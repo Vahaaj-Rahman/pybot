@@ -11,10 +11,7 @@ Run: streamlit run app.py
 import streamlit as st
 import requests
 import json
-import subprocess
-import sys
-import tempfile
-import os
+import re
 from language_detector import (
     detect_language, get_system_prompt,
     LANG_DISPLAY, MODEL,
@@ -242,6 +239,26 @@ div[data-testid="stHorizontalBlock"] .stButton button:hover {
 .retry-btn button  { background: transparent !important; color: var(--muted) !important; border: 1px solid var(--border) !important; }
 .copy-btn button:hover  { background: var(--panel-2) !important; color: var(--text) !important; }
 .retry-btn button:hover { background: var(--panel-2) !important; color: var(--accent) !important; border-color: var(--accent) !important; }
+
+/* ── Download .py button ── */
+.dl-btn button {
+    min-height: 0 !important; height: 28px !important;
+    padding: 0 10px !important; font-size: 12px !important;
+    border-radius: 6px !important; line-height: 28px !important;
+    background: transparent !important; color: var(--muted) !important;
+    border: 1px solid var(--border) !important;
+}
+.dl-btn button:hover { background: var(--panel-2) !important; color: var(--accent) !important; border-color: var(--accent) !important; }
+
+/* ── Generation stats line ── */
+.stats-line { color: var(--muted); font-size: 11px; margin-top: 6px; opacity: .8; }
+
+/* ── Animated "thinking" indicator ── */
+.thinking { color: var(--muted); font-size: 14px; padding: 4px 0; }
+.thinking span { animation: pyblink 1.4s infinite both; }
+.thinking .d2 { animation-delay: .2s; }
+.thinking .d3 { animation-delay: .4s; }
+@keyframes pyblink { 0%, 80%, 100% { opacity: .15; } 40% { opacity: 1; } }
 </style>
 """, unsafe_allow_html=True)
 
@@ -265,8 +282,13 @@ def check_ollama():
 
 
 def stream_chat(ollama_msgs, placeholder):
-    """Stream a reply from the single model into a Streamlit placeholder."""
+    """Stream a reply from the single model into a Streamlit placeholder.
+
+    Returns (reply_text, stats_text). stats_text summarises speed/size and is
+    empty when the model doesn't report timing.
+    """
     reply = ""
+    stats = ""
     try:
         payload = {
             "model":      MODEL,
@@ -284,34 +306,23 @@ def stream_chat(ollama_msgs, placeholder):
                     reply += data.get("message", {}).get("content", "")
                     placeholder.markdown(reply + "▌")
                     if data.get("done"):
+                        ec = data.get("eval_count", 0)
+                        ed = data.get("eval_duration", 0) / 1e9
+                        td = data.get("total_duration", 0) / 1e9
+                        if ec and ed:
+                            stats = f"⚡ {ec / ed:.1f} tok/s · {ec} tokens · {td:.0f}s"
                         break
         placeholder.markdown(reply)
     except Exception as e:
         reply = f"❌ Error: {e}"
         placeholder.markdown(reply)
-    return reply
+    return reply, stats
 
 
-def run_python_code(code):
-    cleaned = code.strip()
-    if cleaned.startswith("```"):
-        lines   = cleaned.splitlines()
-        cleaned = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(cleaned)
-        tmp = f.name
-    try:
-        res = subprocess.run([sys.executable, tmp], capture_output=True, text=True, timeout=15)
-        out, err = res.stdout.strip(), res.stderr.strip()
-        if out and err:
-            return f"Output:\n{out}\n\nErrors:\n{err}"
-        return out or err or "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Timed out after 15 seconds."
-    except Exception as e:
-        return f"Error: {e}"
-    finally:
-        os.unlink(tmp)
+def extract_code(text):
+    """Pull all Python code out of ```python ... ``` blocks in a reply."""
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL)
+    return "\n\n".join(b.rstrip() for b in blocks).strip()
 
 
 # ── Session state ──────────────────────────────────────────────
@@ -370,7 +381,7 @@ with sidebar_col:
 
 # ── Main area ──────────────────────────────────────────────────
 with main_col:
-    tab_chat, tab_run, tab_help = st.tabs(["💬  Chat", "▶  Run Code", "📖  Help"])
+    tab_chat, tab_help = st.tabs(["💬  Chat", "📖  Help"])
 
     # ── CHAT ─────────────────────────────────────────────────
     with tab_chat:
@@ -387,8 +398,14 @@ with main_col:
                 if role == "assistant":
                     with st.chat_message("assistant"):
                         st.markdown(content)
-                    # Copy + Retry bar below reply
-                    _, c1, c2, __ = st.columns([2, 1, 1, 10])
+                        if msg.get("stats"):
+                            st.markdown(
+                                f'<div class="stats-line">{msg["stats"]}</div>',
+                                unsafe_allow_html=True,
+                            )
+                    code = extract_code(content)
+                    # Copy + Retry + optional Download bar below reply
+                    _, c1, c2, c3, __ = st.columns([2, 1, 1, 1, 9])
                     with c1:
                         st.markdown('<div class="copy-btn">', unsafe_allow_html=True)
                         if st.button("📋", key=f"copy_{i}", help="Copy response"):
@@ -406,6 +423,15 @@ with main_col:
                                 st.session_state.messages = st.session_state.messages[:i]
                                 st.rerun()
                         st.markdown('</div>', unsafe_allow_html=True)
+                    with c3:
+                        if code:
+                            st.markdown('<div class="dl-btn">', unsafe_allow_html=True)
+                            st.download_button(
+                                "⬇ .py", data=code, file_name="pybot_code.py",
+                                mime="text/x-python", key=f"dl_{i}",
+                                help="Download the code as a .py file",
+                            )
+                            st.markdown('</div>', unsafe_allow_html=True)
                     continue
 
                 # ── USER: right-aligned HTML bubble ──────────────
@@ -524,11 +550,17 @@ with main_col:
 
                 with st.chat_message("assistant"):
                     placeholder = st.empty()
-                    placeholder.markdown(f"*⚙ {MODEL} is thinking…*")
-                    reply = stream_chat(ollama_msgs, placeholder)
+                    placeholder.markdown(
+                        '<div class="thinking">⚙ PyBot is thinking'
+                        '<span class="d1">.</span><span class="d2">.</span>'
+                        '<span class="d3">.</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                    reply, stats = stream_chat(ollama_msgs, placeholder)
 
                 st.session_state.messages.append({
-                    "role": "assistant", "content": reply, "expanded": False, "editing": False,
+                    "role": "assistant", "content": reply, "stats": stats,
+                    "expanded": False, "editing": False,
                 })
                 st.rerun()
 
@@ -540,26 +572,6 @@ with main_col:
                 "expanded": False, "editing": False,
             })
             st.rerun()
-
-    # ── RUN CODE ─────────────────────────────────────────────
-    with tab_run:
-        st.markdown("### ▶ Run Python Code")
-        st.caption("Paste code and click Run. 15 second timeout.")
-        code = st.text_area(
-            "code", height=300,
-            placeholder="# paste your Python code here\nprint('Hello from PyBot!')",
-            label_visibility="collapsed",
-        )
-        col_btn, _ = st.columns([1, 5])
-        with col_btn:
-            if st.button("▶ Run", type="primary", use_container_width=True):
-                if code.strip():
-                    with st.spinner("Running…"):
-                        result = run_python_code(code)
-                    st.markdown("**Output**")
-                    st.code(result, language="text")
-                else:
-                    st.warning("Paste some code first.")
 
     # ── HELP ─────────────────────────────────────────────────
     with tab_help:
